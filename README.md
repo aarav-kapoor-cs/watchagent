@@ -226,9 +226,12 @@ the triggering observation. All thresholds are named constants at the top of
 
 **Avoiding repeated noise.** A condition that stays true across poll cycles (the
 API only updates hourly, but we poll more often) must not re-fire forever. The
-same `(city, event_type, field, observed_at)` is enforced unique at the storage
-layer, so an identical event is recorded once rather than on every cycle — this
-is covered by `tests/test_event_dedup.py`.
+same `(city, event_type, field, severity, observed_at)` is enforced unique at
+the storage layer, so an identical event is recorded once rather than on every
+cycle. `severity` is part of the key on purpose: a condition that *escalates*
+within one observation window (for example a cross-city spread going from
+moderate to severe) is a real change, not a repeat, so it is still surfaced —
+this is covered by `tests/test_event_dedup.py`.
 
 **What it deliberately avoids:** firing on every reading, firing on absolute
 values alone, and treating all fields identically. The tests encode both
@@ -352,9 +355,10 @@ things a production version would address:
   reasonable hand-picked values, not learned from data. A future version could
   derive them from the stored history and adapt seasonally.
 - **Event dedup is timestamp-based.** Identical events for the same
-  `observed_at` are suppressed, but a slowly drifting condition can still emit
-  one event per new observation. A cooldown window or state machine
-  (fire-on-transition, clear-on-normalise) would be the next refinement.
+  `observed_at` and `severity` are suppressed, but a slowly drifting condition
+  can still emit one event per new observation (or per severity change). A
+  cooldown window or state machine (fire-on-transition, clear-on-normalise)
+  would be the next refinement.
 - **No auth / rate limiting on the API.** The endpoints are read-only and
   unauthenticated, which is fine for a local demo but not for public exposure.
 - **Weather-code transitions are stored but not yet detected.** Surfacing

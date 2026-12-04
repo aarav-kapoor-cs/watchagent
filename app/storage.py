@@ -65,12 +65,21 @@ CREATE INDEX IF NOT EXISTS idx_events_city_time
 # can be applied AFTER collapsing any duplicate rows that a pre-dedup database
 # may already contain — creating it eagerly would fail on such a database.
 #
-# Suppresses repeated identical events: the same condition for the same city at
-# the same observed timestamp is stored once, not on every poll cycle.
+# Suppresses repeated identical events: the same condition at the same severity
+# for the same city at the same observed timestamp is stored once, not on every
+# poll cycle. ``severity`` is part of the key: an earlier version omitted it,
+# which silently dropped a genuinely more severe event (e.g. a cross-city spread
+# escalating from moderate to severe while the observed timestamp was unchanged)
+# because it collided with the already-stored moderate one — losing exactly the
+# escalation an operator most needs to see. Keying on severity keeps a truly
+# identical, persistent condition deduped while still surfacing a change in
+# severity. A new index name lets databases created by the earlier version
+# migrate cleanly (the old index is dropped first in ``_migrate``).
 _EVENTS_DEDUP_INDEX = (
-    "CREATE UNIQUE INDEX IF NOT EXISTS uq_events_dedup "
-    "ON events (city, event_type, field, observed_at)"
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_events_dedup_v2 "
+    "ON events (city, event_type, field, severity, observed_at)"
 )
+_OLD_EVENTS_DEDUP_INDEX_DROP = "DROP INDEX IF EXISTS uq_events_dedup"
 
 # Columns added after the original schema shipped. CREATE TABLE IF NOT EXISTS is
 # a no-op for an already-existing table, so a database created by an earlier
@@ -126,13 +135,16 @@ class Storage:
                         self._conn.execute(
                             f"ALTER TABLE {table} ADD COLUMN {name} {decl}"
                         )
+            # Drop the earlier dedup index (which omitted severity) so the
+            # severity-aware one below replaces it on an upgraded database.
+            self._conn.execute(_OLD_EVENTS_DEDUP_INDEX_DROP)
             # A pre-dedup database can hold duplicate events; collapse them
             # (keep the earliest id) before enforcing the uniqueness index.
             self._conn.execute(
                 """DELETE FROM events
                    WHERE id NOT IN (
                        SELECT MIN(id) FROM events
-                       GROUP BY city, event_type, field, observed_at
+                       GROUP BY city, event_type, field, severity, observed_at
                    )"""
             )
             self._conn.execute(_EVENTS_DEDUP_INDEX)
@@ -202,9 +214,10 @@ class Storage:
     def insert_event(self, event: dict[str, Any]) -> bool:
         """Insert a notable event. Returns True if stored, False if suppressed.
 
-        A repeat of the same (city, event_type, field, observed_at) is dropped by
-        the UNIQUE constraint, so a condition that stays true across poll cycles
-        is recorded once rather than re-firing forever.
+        A repeat of the same (city, event_type, field, severity, observed_at) is
+        dropped by the UNIQUE index, so a condition that stays true across poll
+        cycles is recorded once rather than re-firing forever. A change in
+        severity at the same observed timestamp is NOT a repeat and is kept.
         """
         with self._lock:
             try:
